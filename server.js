@@ -8,20 +8,13 @@ const path = require("path");
 const readline = require("readline");
 
 const app = express();
-const PORT = 3456;
+const PORT = 1111;
 const CLAUDE_DIR = process.env.CLAUDE_DIR || path.join(os.homedir(), ".claude");
 
 if (!fs.existsSync(CLAUDE_DIR)) {
   console.error(`CLAUDE_DIR "${CLAUDE_DIR}" does not exist. Set CLAUDE_DIR in .env or ensure ~/.claude exists.`);
   process.exit(1);
 }
-
-const RATES = {
-  input: parseFloat(process.env.RATE_INPUT ?? "5.0") / 1e6,
-  output: parseFloat(process.env.RATE_OUTPUT ?? "25.0") / 1e6,
-  cacheRead: parseFloat(process.env.RATE_CACHE_READ ?? "0.5") / 1e6,
-  cacheCreate: parseFloat(process.env.RATE_CACHE_CREATE ?? "6.25") / 1e6,
-};
 
 app.use(express.static(__dirname));
 
@@ -37,23 +30,13 @@ app.get("/api/stats", (req, res) => {
   }
 });
 
-// GET /api/history — parse history.jsonl
-app.get("/api/history", (req, res) => {
+// GET /api/history — extract user prompts from per-project JSONL files
+app.get("/api/history", async (req, res) => {
   try {
-    const lines = fs
-      .readFileSync(path.join(CLAUDE_DIR, "history.jsonl"), "utf8")
-      .split("\n")
-      .filter((l) => l.trim());
-    const entries = lines.map((line) => {
-      const obj = JSON.parse(line);
-      return {
-        display: obj.display,
-        timestamp: obj.timestamp,
-        project: obj.project,
-        sessionId: obj.sessionId,
-      };
-    });
-    res.json(entries);
+    const entries = await collectUserPrompts();
+    entries.sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
+    const limit = parseInt(req.query.limit ?? "500", 10);
+    res.json(entries.slice(0, limit));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -134,40 +117,37 @@ app.get("/api/tool-details/:toolName", async (req, res) => {
   }
 });
 
-// GET /api/projects — project-level summary from history.jsonl
-app.get("/api/projects", (req, res) => {
+// GET /api/projects — project-level summary aggregated from per-project JSONL files
+app.get("/api/projects", async (req, res) => {
   try {
-    const lines = fs
-      .readFileSync(path.join(CLAUDE_DIR, "history.jsonl"), "utf8")
-      .split("\n")
-      .filter((l) => l.trim());
-
     const projects = {};
-    for (const line of lines) {
-      const obj = JSON.parse(line);
-      const proj = obj.project || "unknown";
-      if (!projects[proj]) {
-        projects[proj] = {
+    await walkProjectsJsonl((projDir, obj) => {
+      if (obj.type !== "user") return;
+      if (!isUserPrompt(obj)) return; // skip tool_result messages
+      if (!projects[projDir]) {
+        projects[projDir] = {
           messages: 0,
           sessions: new Set(),
           firstSeen: null,
           lastSeen: null,
         };
       }
-      projects[proj].messages++;
-      projects[proj].sessions.add(obj.sessionId);
+      projects[projDir].messages++;
+      if (obj.sessionId) projects[projDir].sessions.add(obj.sessionId);
       const ts = obj.timestamp;
-      if (!projects[proj].firstSeen || ts < projects[proj].firstSeen) {
-        projects[proj].firstSeen = ts;
+      if (ts) {
+        if (!projects[projDir].firstSeen || ts < projects[projDir].firstSeen) {
+          projects[projDir].firstSeen = ts;
+        }
+        if (!projects[projDir].lastSeen || ts > projects[projDir].lastSeen) {
+          projects[projDir].lastSeen = ts;
+        }
       }
-      if (!projects[proj].lastSeen || ts > projects[proj].lastSeen) {
-        projects[proj].lastSeen = ts;
-      }
-    }
+    });
 
     const result = Object.entries(projects).map(([name, data]) => ({
       name,
-      shortName: name.split("/").pop(),
+      shortName: projectShortName(name),
       messages: data.messages,
       sessions: data.sessions.size,
       firstSeen: data.firstSeen,
@@ -203,11 +183,6 @@ app.get("/api/daily-costs", async (req, res) => {
       .sort()
       .map((date) => {
         const d = daily[date];
-        const cost =
-          d.input * RATES.input +
-          d.output * RATES.output +
-          d.cacheRead * RATES.cacheRead +
-          d.cacheCreate * RATES.cacheCreate;
         return {
           date,
           messages: d.messages,
@@ -217,7 +192,6 @@ app.get("/api/daily-costs", async (req, res) => {
           output: d.output,
           cacheRead: d.cacheRead,
           cacheCreate: d.cacheCreate,
-          cost: Math.round(cost * 100) / 100,
           models: d.models,
         };
       });
@@ -231,7 +205,6 @@ app.get("/api/daily-costs", async (req, res) => {
         acc.output += d.output;
         acc.cacheRead += d.cacheRead;
         acc.cacheCreate += d.cacheCreate;
-        acc.cost += d.cost;
         return acc;
       },
       {
@@ -242,20 +215,31 @@ app.get("/api/daily-costs", async (req, res) => {
         output: 0,
         cacheRead: 0,
         cacheCreate: 0,
-        cost: 0,
         models: {},
       },
     );
-    totals.cost = Math.round(totals.cost * 100) / 100;
 
-    // Merge all models into totals
+    // Merge all per-model token breakdowns into totals
     for (const d of days) {
-      for (const [model, count] of Object.entries(d.models || {})) {
-        totals.models[model] = (totals.models[model] || 0) + count;
+      for (const [model, m] of Object.entries(d.models || {})) {
+        if (!totals.models[model]) {
+          totals.models[model] = {
+            responses: 0,
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheCreate: 0,
+          };
+        }
+        totals.models[model].responses += m.responses || 0;
+        totals.models[model].input += m.input || 0;
+        totals.models[model].output += m.output || 0;
+        totals.models[model].cacheRead += m.cacheRead || 0;
+        totals.models[model].cacheCreate += m.cacheCreate || 0;
       }
     }
 
-    res.json({ days, totals, rates: RATES });
+    res.json({ days, totals });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -274,6 +258,86 @@ function findJsonlFiles(dir) {
     }
   }
   return results;
+}
+
+// Derive a human-friendly short name from a project directory name.
+// Project dirs are stored as the absolute path with "/" replaced by "-",
+// e.g. "-Users-luminous-m3-1-Downloads-apps-battle-arena-Damna" -> "Damna".
+function projectShortName(dirName) {
+  const parts = dirName.split("-").filter(Boolean);
+  return parts[parts.length - 1] || dirName;
+}
+
+// True if this user-typed entry is an actual prompt (not a tool_result reply).
+function isUserPrompt(obj) {
+  const content = obj.message && obj.message.content;
+  if (typeof content === "string") return content.trim().length > 0;
+  if (Array.isArray(content)) {
+    return content.some((c) => c && c.type === "text" && typeof c.text === "string" && c.text.trim());
+  }
+  return false;
+}
+
+// Extract the displayable prompt text from a user message.
+function extractUserText(obj) {
+  const content = obj.message && obj.message.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const text = content
+      .filter((c) => c && c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("\n")
+      .trim();
+    return text;
+  }
+  return "";
+}
+
+// Walk every JSONL line under ~/.claude/projects/, invoking cb(projDir, obj).
+async function walkProjectsJsonl(cb) {
+  const projectsDir = path.join(CLAUDE_DIR, "projects");
+  if (!fs.existsSync(projectsDir)) return;
+  const projectDirs = fs
+    .readdirSync(projectsDir)
+    .filter((d) => fs.statSync(path.join(projectsDir, d)).isDirectory());
+
+  for (const projDir of projectDirs) {
+    const files = findJsonlFiles(path.join(projectsDir, projDir));
+    for (const file of files) {
+      await new Promise((resolve) => {
+        const stream = fs.createReadStream(file, { encoding: "utf8" });
+        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        rl.on("line", (line) => {
+          try {
+            cb(projDir, JSON.parse(line));
+          } catch {
+            // skip malformed lines
+          }
+        });
+        rl.on("close", resolve);
+        rl.on("error", resolve);
+      });
+    }
+  }
+}
+
+// Collect every user prompt across all projects, with project + session metadata.
+async function collectUserPrompts() {
+  const entries = [];
+  await walkProjectsJsonl((projDir, obj) => {
+    if (obj.type !== "user") return;
+    if (!isUserPrompt(obj)) return;
+    const text = extractUserText(obj);
+    if (!text) return;
+    entries.push({
+      display: text.length > 500 ? text.slice(0, 500) + "…" : text,
+      timestamp: obj.timestamp || null,
+      project: projDir,
+      projectShort: projectShortName(projDir),
+      sessionId: obj.sessionId || null,
+    });
+  });
+  return entries;
 }
 
 // Parse a JSONL file and extract tool_use entries
@@ -344,14 +408,32 @@ function parseDailyCosts(filePath, daily) {
 
         if (obj.type === "assistant" && obj.message) {
           const usage = obj.message.usage || {};
-          daily[day].input += usage.input_tokens || 0;
-          daily[day].output += usage.output_tokens || 0;
-          daily[day].cacheRead += usage.cache_read_input_tokens || 0;
-          daily[day].cacheCreate += usage.cache_creation_input_tokens || 0;
+          const inTok = usage.input_tokens || 0;
+          const outTok = usage.output_tokens || 0;
+          const cacheR = usage.cache_read_input_tokens || 0;
+          const cacheC = usage.cache_creation_input_tokens || 0;
 
-          // Track model usage
+          daily[day].input += inTok;
+          daily[day].output += outTok;
+          daily[day].cacheRead += cacheR;
+          daily[day].cacheCreate += cacheC;
+
+          // Per-model token breakdown
           const model = obj.message.model || "unknown";
-          daily[day].models[model] = (daily[day].models[model] || 0) + 1;
+          if (!daily[day].models[model]) {
+            daily[day].models[model] = {
+              responses: 0,
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheCreate: 0,
+            };
+          }
+          daily[day].models[model].responses++;
+          daily[day].models[model].input += inTok;
+          daily[day].models[model].output += outTok;
+          daily[day].models[model].cacheRead += cacheR;
+          daily[day].models[model].cacheCreate += cacheC;
 
           const content = obj.message.content;
           if (Array.isArray(content)) {

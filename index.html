@@ -319,8 +319,15 @@
   </div>
 
   <div class="section">
-    <h2>Daily Cost &amp; Cache</h2>
+    <h2>Daily Token Usage</h2>
     <div id="daily-costs">
+      <div class="loading">Loading...</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Tokens by Model</h2>
+    <div id="model-breakdown">
       <div class="loading">Loading...</div>
     </div>
   </div>
@@ -379,12 +386,18 @@
     };
 
     async function load() {
+      const fetchJson = (url, fallback) =>
+        fetch(url)
+          .then(r => r.json())
+          .then(d => (d && d.error !== undefined ? fallback : d))
+          .catch(() => fallback);
+
       const [stats, history, toolData, projects, costData] = await Promise.all([
-        fetch('/api/stats').then(r => r.json()),
-        fetch('/api/history').then(r => r.json()),
-        fetch('/api/tool-calls').then(r => r.json()),
-        fetch('/api/projects').then(r => r.json()),
-        fetch('/api/daily-costs').then(r => r.json()),
+        fetchJson('/api/stats', {}),
+        fetchJson('/api/history', []),
+        fetchJson('/api/tool-calls', { tools: [], byProject: {} }),
+        fetchJson('/api/projects', []),
+        fetchJson('/api/daily-costs', { days: [], totals: {} }),
       ]);
 
       renderSummary(costData, stats);
@@ -404,22 +417,23 @@
       function calcMetrics(d) {
         const allInput = d.input + d.cacheRead + d.cacheCreate;
         const hitRate = allInput > 0 ? (d.cacheRead / allInput * 100) : 0;
-        const noCacheCost = (allInput * 5.0 + d.output * 25.0) / 1e6;
-        const saved = noCacheCost - d.cost;
-        return { hitRate, saved };
+        const totalTokens = allInput + d.output;
+        return { hitRate, totalTokens };
       }
 
       function topModelsCard(models, cls) {
         if (!models || Object.keys(models).length === 0) return '';
-        const sorted = Object.entries(models).sort((a, b) => b[1] - a[1]).slice(0, 3);
+        const sorted = Object.entries(models)
+          .sort((a, b) => (b[1].responses || 0) - (a[1].responses || 0))
+          .slice(0, 3);
         return `
         <div class="top-models" style="margin-top:12px;padding-top:12px;border-top:1px solid #21262d">
           <div class="metric-label" style="margin-bottom:8px">Top Models</div>
-          ${sorted.map(([model, count], i) => `
+          ${sorted.map(([model, m], i) => `
             <div style="display:flex;align-items:center;gap:8px;padding:4px 0">
               <span class="model-rank" style="font-size:0.65rem;color:#8b949e;min-width:16px">${i + 1}.</span>
               <span class="model-name" style="font-size:0.75rem;color:#d2a8ff;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${model}</span>
-              <span class="model-count" style="font-size:0.7rem;color:#8b949e">${fmt(count)} responses</span>
+              <span class="model-count" style="font-size:0.7rem;color:#8b949e">${fmt(m.responses)} responses &middot; ${fmt((m.output || 0))} out</span>
             </div>
           `).join('')}
         </div>`;
@@ -458,20 +472,20 @@
           <hr class="summary-divider">
           <div class="metric-grid">
             <div class="metric">
-              <div class="metric-label">Est. Cost</div>
-              <div class="metric-value amber">$${data.cost.toFixed(2)}</div>
+              <div class="metric-label">Input Tokens</div>
+              <div class="metric-value amber">${fmt(data.input)}</div>
             </div>
             <div class="metric">
-              <div class="metric-label">Saved</div>
-              <div class="metric-value green">$${m.saved.toFixed(2)}</div>
+              <div class="metric-label">Output Tokens</div>
+              <div class="metric-value pink">${fmt(data.output)}</div>
             </div>
             <div class="metric">
               <div class="metric-label">Cache Read</div>
               <div class="metric-value blue">${fmt(data.cacheRead)}</div>
             </div>
             <div class="metric">
-              <div class="metric-label">Output Tokens</div>
-              <div class="metric-value">${fmt(data.output)}</div>
+              <div class="metric-label">Cache Write</div>
+              <div class="metric-value green">${fmt(data.cacheCreate)}</div>
             </div>
           </div>
           ${topModelsCard(models, cls)}
@@ -509,54 +523,49 @@
         return;
       }
 
-      // Render cache summary cards
+      // Render cache summary cards (token-based)
       const totalAllInput = totals.input + totals.cacheRead + totals.cacheCreate;
       const hitRate = totalAllInput > 0 ? (totals.cacheRead / totalAllInput * 100) : 0;
-      const costWithoutCache = (totalAllInput * 5.0 + totals.output * 25.0) / 1e6;
-      const saved = costWithoutCache - totals.cost;
-      const savingsPct = costWithoutCache > 0 ? ((1 - totals.cost / costWithoutCache) * 100) : 0;
+      const grandTotal = totalAllInput + totals.output;
 
       document.getElementById('cache-cards').innerHTML = [
         card('Cache Hit Rate', hitRate.toFixed(1) + '%', `${fmt(totals.cacheRead)} of ${fmt(totalAllInput)} input tokens`),
-        card('Cost With Cache', '$' + totals.cost.toFixed(2), 'What you actually paid'),
-        card('Cost Without Cache', '$' + costWithoutCache.toFixed(2), 'If all input at $5/M'),
-        card('Cache Savings', '$' + saved.toFixed(2), savingsPct.toFixed(0) + '% cheaper'),
+        card('Total Tokens', fmt(grandTotal), 'Input + cache + output'),
+        card('Cache Read', fmt(totals.cacheRead), 'Served from cache'),
+        card('Cache Write', fmt(totals.cacheCreate), 'Written to cache'),
       ].join('');
 
-      // Daily table with cache columns
-      const maxCost = Math.max(...days.map(d => d.cost));
+      // Daily table — token-based columns
+      const maxOutput = Math.max(...days.map(d => d.output)) || 1;
 
       const rows = days.map(d => {
         const allInput = d.input + d.cacheRead + d.cacheCreate;
         const hr = allInput > 0 ? (d.cacheRead / allInput * 100) : 0;
-        const noCacheCost = (allInput * 5.0 + d.output * 25.0) / 1e6;
-        const sv = noCacheCost - d.cost;
         return `
         <tr>
           <td>${d.date}</td>
           <td class="cost-value">${fmt(d.messages)}</td>
           <td class="cost-value">${fmt(d.toolCalls)}</td>
           <td class="cost-value">${fmt(d.sessions)}</td>
+          <td class="cost-value">${fmt(d.input)}</td>
+          <td class="cost-value">
+            <div class="bar-container">
+              <span class="cost-bar" style="width: ${Math.max((d.output / maxOutput) * 80, 2)}px"></span>
+              <span>${fmt(d.output)}</span>
+            </div>
+          </td>
           <td class="cost-value">${fmt(d.cacheRead)}</td>
           <td class="cost-value">${fmt(d.cacheCreate)}</td>
           <td class="cost-value" style="color: ${hr > 80 ? '#7ee787' : hr > 50 ? '#d29922' : '#f85149'}">${hr.toFixed(1)}%</td>
-          <td class="cost-value">
-            <div class="bar-container">
-              <span class="cost-bar" style="width: ${Math.max((d.cost / maxCost) * 80, 2)}px"></span>
-              <span>$${d.cost.toFixed(2)}</span>
-            </div>
-          </td>
-          <td class="cost-value" style="color: #7ee787">$${sv.toFixed(2)}</td>
         </tr>
       `}).join('');
 
-      const totalNoCacheCost = costWithoutCache;
       container.innerHTML = `
         <table>
           <thead>
             <tr>
               <th>Date</th><th style="text-align:right">Msgs</th><th style="text-align:right">Tools</th><th style="text-align:right">Sess</th>
-              <th style="text-align:right">Cache Read</th><th style="text-align:right">Cache Write</th><th style="text-align:right">Hit Rate</th><th style="text-align:right">Est. Cost</th><th style="text-align:right">Saved</th>
+              <th style="text-align:right">Input</th><th style="text-align:right">Output</th><th style="text-align:right">Cache Read</th><th style="text-align:right">Cache Write</th><th style="text-align:right">Hit Rate</th>
             </tr>
           </thead>
           <tbody>
@@ -566,15 +575,93 @@
               <td class="cost-value">${fmt(totals.messages)}</td>
               <td class="cost-value">${fmt(totals.toolCalls)}</td>
               <td class="cost-value">${fmt(totals.sessions)}</td>
-              <td class="cost-value">${fmt(totals.cacheRead)}</td>
-              <td class="cost-value">${fmt(totals.cacheCreate)}</td>
-              <td class="cost-value" style="color: #7ee787">${hitRate.toFixed(1)}%</td>
-              <td class="cost-value"><strong>$${totals.cost.toFixed(2)}</strong></td>
-              <td class="cost-value" style="color: #7ee787"><strong>$${saved.toFixed(2)}</strong></td>
+              <td class="cost-value"><strong>${fmt(totals.input)}</strong></td>
+              <td class="cost-value"><strong>${fmt(totals.output)}</strong></td>
+              <td class="cost-value"><strong>${fmt(totals.cacheRead)}</strong></td>
+              <td class="cost-value"><strong>${fmt(totals.cacheCreate)}</strong></td>
+              <td class="cost-value" style="color: #7ee787"><strong>${hitRate.toFixed(1)}%</strong></td>
             </tr>
           </tbody>
         </table>
-        <div class="cost-note">Rates: Bedrock (ap-southeast-2) — Input $5/M, Output $25/M, Cache Read $0.50/M, Cache Write $6.25/M. Derived from actual session costs. Edit RATES in server.js to adjust.</div>
+      `;
+
+      renderModelBreakdown(totals.models);
+    }
+
+    function renderModelBreakdown(models) {
+      const container = document.getElementById('model-breakdown');
+      if (!container) return;
+      const entries = Object.entries(models || {});
+      if (!entries.length) {
+        container.innerHTML = '<div class="loading">No model data found</div>';
+        return;
+      }
+
+      const withTotals = entries.map(([model, m]) => ({
+        model,
+        responses: m.responses || 0,
+        input: m.input || 0,
+        output: m.output || 0,
+        cacheRead: m.cacheRead || 0,
+        cacheCreate: m.cacheCreate || 0,
+        total: (m.input || 0) + (m.output || 0) + (m.cacheRead || 0) + (m.cacheCreate || 0),
+      }));
+
+      withTotals.sort((a, b) => b.total - a.total);
+      const maxTotal = withTotals[0].total || 1;
+
+      const tot = withTotals.reduce((a, r) => ({
+        responses: a.responses + r.responses,
+        input: a.input + r.input,
+        output: a.output + r.output,
+        cacheRead: a.cacheRead + r.cacheRead,
+        cacheCreate: a.cacheCreate + r.cacheCreate,
+        total: a.total + r.total,
+      }), { responses: 0, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, total: 0 });
+
+      const rows = withTotals.map(r => `
+        <tr>
+          <td class="tool-name">${r.model}</td>
+          <td class="cost-value">${fmt(r.responses)}</td>
+          <td class="cost-value">${fmt(r.input)}</td>
+          <td class="cost-value">${fmt(r.output)}</td>
+          <td class="cost-value">${fmt(r.cacheRead)}</td>
+          <td class="cost-value">${fmt(r.cacheCreate)}</td>
+          <td class="cost-value">
+            <div class="bar-container">
+              <span class="cost-bar" style="width: ${Math.max((r.total / maxTotal) * 80, 2)}px; background:#388bfd"></span>
+              <span>${fmt(r.total)}</span>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+
+      container.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th style="text-align:right">Responses</th>
+              <th style="text-align:right">Input</th>
+              <th style="text-align:right">Output</th>
+              <th style="text-align:right">Cache Read</th>
+              <th style="text-align:right">Cache Write</th>
+              <th style="text-align:right">Total Tokens</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+            <tr class="cost-total">
+              <td>Total</td>
+              <td class="cost-value">${fmt(tot.responses)}</td>
+              <td class="cost-value">${fmt(tot.input)}</td>
+              <td class="cost-value">${fmt(tot.output)}</td>
+              <td class="cost-value">${fmt(tot.cacheRead)}</td>
+              <td class="cost-value">${fmt(tot.cacheCreate)}</td>
+              <td class="cost-value"><strong>${fmt(tot.total)}</strong></td>
+            </tr>
+          </tbody>
+        </table>
       `;
     }
 
@@ -684,6 +771,10 @@
 
     function renderProjects(projects) {
       const tbody = document.getElementById('projects-body');
+      if (!Array.isArray(projects) || projects.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="loading">No project data found</td></tr>';
+        return;
+      }
       tbody.innerHTML = projects.map(p => `
         <tr>
           <td><span class="project-badge">${p.shortName}</span><br><span class="session-id">${p.name}</span></td>
@@ -695,21 +786,24 @@
     }
 
     function renderHistory(history) {
+      const tbody = document.getElementById('history-table-body');
+      const tabsEl = document.getElementById('history-tabs');
+      if (!Array.isArray(history) || history.length === 0) {
+        tabsEl.innerHTML = '';
+        tbody.innerHTML = '<tr><td colspan="4" class="loading">No prompt history found</td></tr>';
+        return;
+      }
       // Get unique projects for tabs
       const allProjects = [...new Set(history.map(h => h.project))];
-      const tabsEl = document.getElementById('history-tabs');
 
       tabsEl.innerHTML = `<button class="tab active" data-project="all">All</button>` +
         allProjects.map(p =>
           `<button class="tab" data-project="${p}">${shortProject(p)}</button>`
         ).join('');
 
-      const tbody = document.getElementById('history-table-body');
-
       function render(filter) {
-        const filtered = filter === 'all' ? history : history.filter(h => h.project === filter);
-        // Show most recent first
-        const sorted = [...filtered].reverse();
+        const sorted = filter === 'all' ? history : history.filter(h => h.project === filter);
+        // Server already returns newest-first
         tbody.innerHTML = sorted.map(h => `
           <tr>
             <td style="white-space:nowrap">${fmtDateTime(h.timestamp)}</td>
